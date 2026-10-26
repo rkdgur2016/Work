@@ -1,0 +1,11 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.venv
+venv/
+.env
+
+# Output folder (downloaded videos, chunks, subtitles, burned videos)
+output/
+**/output/

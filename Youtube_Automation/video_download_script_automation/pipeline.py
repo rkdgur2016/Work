@@ -11,11 +11,15 @@ YouTube Long Video Chunking & Subtitle Automation Pipeline
 import os
 import sys
 import re
+import time
 import math
 import shutil
 import logging
 import argparse
 import subprocess
+import json
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 
@@ -113,55 +117,102 @@ def get_video_info(url: str) -> Dict:
 # =====================================================================
 # 3. 유튜브 자막 추출 (1단계 우선 시도)
 # =====================================================================
+def is_youtube_block_error(e: Exception) -> bool:
+    """유튜브 IP 차단 또는 429 Too Many Requests 에러 여부를 판정합니다."""
+    msg = str(e).lower()
+    type_name = type(e).__name__.lower()
+    return (
+        "ipblock" in type_name
+        or "requestblocked" in type_name
+        or "block" in type_name
+        or "blocked" in msg
+        or "blocking requests" in msg
+        or "too many requests" in msg
+        or "429" in msg
+    )
+
+
 def fetch_youtube_captions_multi(
     video_id: str,
-    target_languages: Tuple[str, ...] = ("en", "ko")
+    target_languages: Tuple[str, ...] = ("en", "ko"),
+    max_retries: int = 1,
+    retry_delay_sec: int = 60
 ) -> Dict[str, List[Dict]]:
     """
     youtube-transcript-api를 이용하여 지정된 모든 언어(예: 영어, 한국어)의 자막을 각각 조회합니다.
     수동 자막(is_generated=False)을 자동 생성 자막보다 우선 선택합니다.
+    유튜브 IP 차단(IpBlocked / 429) 감지 시 1분(60초) 대기 후 재시도합니다.
     반환값: { 'en': [...], 'ko': [...] }
     """
     logger.info(f"[{video_id}] 유튜브 자막(API) 다중 언어 조회 시도: {target_languages}...")
-    captions_by_lang = {}
-    try:
-        ytt = YouTubeTranscriptApi()
-        transcript_list = ytt.list(video_id)
 
-        for lang in target_languages:
-            # lang 코드로 시작하는 자막 검색 (예: 'en' -> 'en', 'en-US' / 'ko' -> 'ko', 'ko-KR')
-            candidates = [
-                t for t in transcript_list
-                if t.language_code == lang or t.language_code.startswith(f"{lang}-")
-            ]
-            if not candidates:
-                continue
-            candidates.sort(key=lambda t: t.is_generated)
-            chosen = candidates[0]
-            logger.info(f"[{video_id}] [{lang}] 자막 발견: 코드={chosen.language_code}, 자동생성={chosen.is_generated}")
+    for attempt in range(max_retries + 1):
+        captions_by_lang = {}
+        blocked = False
+        try:
+            ytt = YouTubeTranscriptApi()
+            transcript_list = ytt.list(video_id)
 
-            fetched = chosen.fetch()
-            raw_data = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else fetched
-            cleaned = []
-            for item in raw_data:
-                start = float(item.get("start", 0) if isinstance(item, dict) else getattr(item, "start", 0))
-                duration = float(item.get("duration", 0) if isinstance(item, dict) else getattr(item, "duration", 0))
-                text = str(item.get("text", "") if isinstance(item, dict) else getattr(item, "text", "")).strip()
-                if text:
-                    cleaned.append({
-                        "start": start,
-                        "duration": duration,
-                        "end": start + duration,
-                        "text": text
-                    })
-            if cleaned:
-                captions_by_lang[lang] = cleaned
-                logger.info(f"[{video_id}] [{lang}] 자막 {len(cleaned)}개 세그먼트 로드 완료.")
+            for lang in target_languages:
+                try:
+                    # lang 코드로 시작하는 자막 검색 (예: 'en' -> 'en', 'en-US' / 'ko' -> 'ko', 'ko-KR')
+                    candidates = [
+                        t for t in transcript_list
+                        if t.language_code == lang or t.language_code.startswith(f"{lang}-")
+                    ]
+                    if not candidates:
+                        continue
+                    candidates.sort(key=lambda t: t.is_generated)
+                    chosen = candidates[0]
+                    logger.info(f"[{video_id}] [{lang}] 자막 발견: 코드={chosen.language_code}, 자동생성={chosen.is_generated}")
 
-    except Exception as e:
-        logger.warning(f"[{video_id}] 유튜브 자막 조회 중 예외: {e}")
+                    fetched = chosen.fetch()
+                    raw_data = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else fetched
+                    cleaned = []
+                    for item in raw_data:
+                        start = float(item.get("start", 0) if isinstance(item, dict) else getattr(item, "start", 0))
+                        duration = float(item.get("duration", 0) if isinstance(item, dict) else getattr(item, "duration", 0))
+                        text = str(item.get("text", "") if isinstance(item, dict) else getattr(item, "text", "")).strip()
+                        if text:
+                            cleaned.append({
+                                "start": start,
+                                "duration": duration,
+                                "end": start + duration,
+                                "text": text
+                            })
+                    if cleaned:
+                        captions_by_lang[lang] = cleaned
+                        logger.info(f"[{video_id}] [{lang}] 자막 {len(cleaned)}개 세그먼트 로드 완료.")
+                except Exception as lang_e:
+                    if is_youtube_block_error(lang_e):
+                        logger.warning(f"[{video_id}] [{lang}] 자막 다운로드 중 유튜브 IP 차단 감지: {lang_e}")
+                        blocked = True
+                        break
+                    else:
+                        logger.warning(f"[{video_id}] [{lang}] 자막 다운로드 중 오류 발생 (다른 언어는 계속 진행): {lang_e}")
 
-    return captions_by_lang
+        except Exception as e:
+            if is_youtube_block_error(e):
+                logger.warning(f"[{video_id}] 유튜브 자막 목록 조회 중 IP 차단 감지: {e}")
+                blocked = True
+            else:
+                logger.warning(f"[{video_id}] 유튜브 자막 조회 중 예외: {e}")
+
+        if blocked and attempt < max_retries:
+            logger.warning(f"[{video_id}] 유튜브 차단(IP Block) 회피를 위해 {retry_delay_sec}초(1분) 동안 대기 후 다시 시도합니다... (시도 {attempt + 1}/{max_retries})")
+            time.sleep(retry_delay_sec)
+            continue
+
+        if captions_by_lang:
+            return captions_by_lang
+
+        if blocked:
+            logger.warning(f"[{video_id}] {max_retries}회 재시도 후에도 차단이 지속되어 2단계 로컬 AI(faster-whisper) 폴백으로 안전하게 전환합니다.")
+            return {}
+
+        return captions_by_lang
+
+    return {}
 
 
 def merge_bilingual_captions(primary_caps: List[Dict], secondary_caps: List[Dict]) -> List[Dict]:
@@ -322,10 +373,10 @@ def transcribe_section_whisper(
     video_path: Path,
     ffmpeg_exe: str,
     model_size: str = "base"
-) -> List[Dict]:
+) -> Tuple[List[Dict], str]:
     """
     다운로드된 10분 구간 영상에서 faster-whisper로 음성을 인식하고 타임스탬프와 텍스트를 생성합니다.
-    반환되는 시간은 이미 해당 구간(0초 시작) 기준입니다.
+    반환되는 시간은 이미 해당 구간(0초 시작) 기준이며, (세그먼트 리스트, 감지된 언어 코드)를 반환합니다.
     """
     logger.info(f"[{video_path.name}] faster-whisper 로컬 전사 시작...")
     audio = load_audio_via_ffmpeg(video_path, ffmpeg_exe)
@@ -349,8 +400,126 @@ def transcribe_section_whisper(
                 "duration": float(s.end - s.start),
                 "text": text
             })
-    logger.info(f"[{video_path.name}] faster-whisper 전사 완료: 언어={info.language}, 세그먼트={len(result_segments)}개")
+    detected_lang = getattr(info, "language", "en") or "en"
+    logger.info(f"[{video_path.name}] faster-whisper 전사 완료: 언어={detected_lang}, 세그먼트={len(result_segments)}개")
+    return result_segments, detected_lang
+
+
+# =====================================================================
+# 5-1. 무료 Google Translate 자동 번역 엔진
+# =====================================================================
+def translate_text_single(text: str, src: str = "en", tgt: str = "ko") -> str:
+    """단일 텍스트를 무료 Google Translate 웹 엔드포인트를 통해 번역합니다."""
+    text_clean = text.strip()
+    if not text_clean:
+        return ""
+    try:
+        url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={src}&tl={tgt}&dt=t&q=" + urllib.parse.quote(text_clean)
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            return "".join([part[0] for part in data[0] if part[0]])
+    except Exception as e:
+        logger.warning(f"단일 문장 번역 실패 ('{text_clean[:30]}...'): {e}")
+        return text_clean
+
+
+def translate_captions(
+    segments: List[Dict],
+    src_lang: str = "en",
+    tgt_lang: str = "ko"
+) -> List[Dict]:
+    """
+    자막 세그먼트 리스트의 텍스트를 대상 언어(기본값: 한국어 'ko')로 고속 번역합니다.
+    속도 극대화를 위해 35개 단위로 일괄(Batch) 번역하고, 줄바꿈 불일치 시 개별 번역으로 안전하게 폴백합니다.
+    """
+    if not segments:
+        return []
+
+    logger.info(f"자막 자동 번역 시작 ({src_lang} -> {tgt_lang}): 총 {len(segments)}개 세그먼트...")
+    texts = [seg["text"].replace("\n", " ").strip() for seg in segments]
+    translated_texts = []
+    chunk_size = 35
+
+    for i in range(0, len(texts), chunk_size):
+        chunk = texts[i:i + chunk_size]
+        joined = "\n".join(chunk)
+        chunk_success = False
+        try:
+            url = f"https://translate.googleapis.com/translate_a/single?client=gtx&sl={src_lang}&tl={tgt_lang}&dt=t&q=" + urllib.parse.quote(joined)
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                full_trans = "".join([part[0] for part in data[0] if part[0]])
+                split_lines = [l.strip() for l in full_trans.split("\n") if l.strip()]
+                if len(split_lines) == len(chunk):
+                    translated_texts.extend(split_lines)
+                    chunk_success = True
+        except Exception as e:
+            logger.debug(f"배치 번역 일시 오류({i}~{i+chunk_size}): {e}")
+
+        if not chunk_success:
+            # 개별 라인 폴백 번역
+            for t in chunk:
+                translated_texts.append(translate_text_single(t, src=src_lang, tgt=tgt_lang))
+
+    result_segments = []
+    for seg, trans_text in zip(segments, translated_texts):
+        result_segments.append({
+            "start": seg["start"],
+            "end": seg["end"],
+            "duration": seg.get("duration", seg["end"] - seg["start"]),
+            "text": trans_text if trans_text else seg["text"]
+        })
+
+    logger.info(f"자막 자동 번역 완료 ({src_lang} -> {tgt_lang}): {len(result_segments)}개 세그먼트 완료")
     return result_segments
+
+
+def parse_srt_time(time_str: str) -> float:
+    """SRT 타임코드(HH:MM:SS,mmm)를 초 단위(float)로 변환합니다."""
+    time_str = time_str.strip().replace(",", ".")
+    parts = time_str.split(":")
+    if len(parts) == 3:
+        return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
+    elif len(parts) == 2:
+        return float(parts[0]) * 60 + float(parts[1])
+    return float(time_str)
+
+
+def parse_srt_file(srt_path: Path) -> List[Dict]:
+    """기존 .srt 자막 파일을 읽어 세그먼트 리스트로 파싱합니다."""
+    if not srt_path.exists():
+        return []
+    with open(srt_path, "r", encoding="utf-8", errors="replace") as f:
+        content = f.read()
+
+    blocks = re.split(r"\n\s*\n", content.strip())
+    segments = []
+    time_pattern = re.compile(r"(\d{2}:\d{2}:\d{2}[,\.]\d{3})\s*-->\s*(\d{2}:\d{2}:\d{2}[,\.]\d{3})")
+    for block in blocks:
+        lines = [line.strip() for line in block.splitlines() if line.strip()]
+        if not lines:
+            continue
+        time_idx = -1
+        m = None
+        for i, line in enumerate(lines):
+            m = time_pattern.search(line)
+            if m:
+                time_idx = i
+                break
+        if m and time_idx != -1:
+            start_sec = parse_srt_time(m.group(1))
+            end_sec = parse_srt_time(m.group(2))
+            text = "\n".join(lines[time_idx + 1:])
+            if text:
+                segments.append({
+                    "start": start_sec,
+                    "end": end_sec,
+                    "duration": end_sec - start_sec,
+                    "text": text
+                })
+    return segments
 
 
 # =====================================================================
@@ -565,10 +734,11 @@ def process_video_pipeline(
         raw_video_path = raw_dir / f"{safe_title}_{part_tag}_raw.mp4"
         ko_srt_path = srt_dir / f"{safe_title}_{part_tag}_ko.srt"
         en_srt_path = srt_dir / f"{safe_title}_{part_tag}_en.srt"
+        whisper_srt_path = srt_dir / f"{safe_title}_{part_tag}_whisper.srt"
         burned_video_path = burned_dir / f"{safe_title}_{part_tag}_burned.mp4"
 
-        # 영상에 합성할 기본 목표 자막 파일 식별
-        target_burn_srt = ko_srt_path if (burn_lang == "ko" and ko_srt_path.exists()) else (en_srt_path if en_srt_path.exists() else None)
+        # 영상에 합성할 기본 목표 자막 파일 식별 (기본값: 한국어 자막만 합성)
+        target_burn_srt = ko_srt_path if burn_lang == "ko" else (en_srt_path if burn_lang == "en" else ko_srt_path)
 
         # 사용자가 자막 파일(.srt)을 직접 수정한 경우 감지:
         # 자막 파일의 수정 시간(st_mtime)이 기존 합성 영상보다 최신이면 자동으로 재합성 실행!
@@ -578,22 +748,27 @@ def process_video_pipeline(
                 srt_is_newer = True
                 logger.info(f"파트 [{idx}/{total_count}] 자막 파일 수정 감지 ({target_burn_srt.name}): 수정된 자막으로 영상을 재합성합니다.")
 
-        # 이미 최종 합성 영상과 자막이 완성되었고, 자막 파일이 수정되지 않았으며, force_reburn이 아닐 때만 건너뛰기
+        # 건너뛰기 조건:
+        # 1. 최종 합성 영상이 이미 존재하고
+        # 2. 한국어 자막(_ko.srt)과 영어 자막(_en.srt)이 둘 다 반드시 존재하며 (2종류 필수 완비)
+        # 3. 자막 파일이 수정되지 않았고
+        # 4. 강제 재합성(force_reburn)이 아닐 때만 건너뛰기
         if (
             burned_video_path.exists()
             and burned_video_path.stat().st_size > 1024
-            and (ko_srt_path.exists() or en_srt_path.exists())
+            and ko_srt_path.exists()
+            and en_srt_path.exists()
             and not srt_is_newer
             and not force_reburn
         ):
-            logger.info(f"파트 [{idx}/{total_count}] 이미 최종 완료됨: 즉시 건너뜁니다 ({burned_video_path.name})")
+            logger.info(f"파트 [{idx}/{total_count}] 이미 최종 완료됨 (한국어/영어 자막 및 합성 영상 완비): 건너뜁니다 ({burned_video_path.name})")
             summary_results["processed_parts"].append({
                 "part": idx,
                 "tag": part_tag,
                 "start": start_sec,
                 "end": end_sec,
-                "en_srt": str(en_srt_path) if en_srt_path.exists() else None,
-                "ko_srt": str(ko_srt_path) if ko_srt_path.exists() else None,
+                "en_srt": str(en_srt_path),
+                "ko_srt": str(ko_srt_path),
                 "burned_video": str(burned_video_path)
             })
             continue
@@ -609,60 +784,92 @@ def process_video_pipeline(
             else:
                 logger.info(f"기존 다운로드 파일 재사용: {raw_video_path.name}")
 
-            # Step B: 자막 생성 (영어, 한국어 2개 파일로 분리 저장)
-            part_caps_by_lang = {}
-            if using_youtube_api:
-                for lang_code in languages:
-                    lang_srt_path = srt_dir / f"{safe_title}_{part_tag}_{lang_code}.srt"
-                    # 사용자가 직접 오타를 수정한 자막 보호: 파일이 이미 존재하면 덮어쓰지 않고 보존!
-                    if lang_srt_path.exists() and lang_srt_path.stat().st_size > 0:
-                        logger.info(f"기존 자막 파일 보존(사용자 수정본 유지): {lang_srt_path.name}")
-                        part_caps_by_lang[lang_code] = True
-                    elif lang_code in captions_by_lang:
-                        filtered = filter_and_offset_captions(captions_by_lang[lang_code], start_sec, end_sec)
-                        if filtered:
-                            part_caps_by_lang[lang_code] = filtered
-                            write_srt_file(filtered, lang_srt_path)
+            # Step B: 자막 생성 (한국어, 영어 2종류 필수 생성)
+            en_caps = None
+            ko_caps = None
 
-            # 유튜브 자막이 아예 없거나 해당 파트 자막이 비어있으면 faster-whisper 폴백
-            whisper_srt_path = srt_dir / f"{safe_title}_{part_tag}_whisper.srt"
-            if not part_caps_by_lang:
-                if whisper_srt_path.exists() and whisper_srt_path.stat().st_size > 0:
-                    logger.info(f"기존 Whisper 자막 파일 보존(사용자 수정본 유지): {whisper_srt_path.name}")
-                    part_caps_by_lang["whisper"] = True
+            # B-1. 기존 파일 보존 검사 (사용자가 직접 수정한 파일이 있으면 최우선 보존)
+            if en_srt_path.exists() and en_srt_path.stat().st_size > 0:
+                logger.info(f"기존 영어 자막 보존(사용자 수정본 유지): {en_srt_path.name}")
+                en_caps = parse_srt_file(en_srt_path)
+            if ko_srt_path.exists() and ko_srt_path.stat().st_size > 0:
+                logger.info(f"기존 한국어 자막 보존(사용자 수정본 유지): {ko_srt_path.name}")
+                ko_caps = parse_srt_file(ko_srt_path)
+
+            # B-2. 기존 whisper.srt 파일이 있고 en 또는 ko가 없는 경우 재활용
+            if (not en_caps or not ko_caps) and whisper_srt_path.exists() and whisper_srt_path.stat().st_size > 0:
+                logger.info(f"기존 Whisper 전사 자막 발견: {whisper_srt_path.name}")
+                whisper_parsed = parse_srt_file(whisper_srt_path)
+                if whisper_parsed:
+                    if not en_caps:
+                        en_caps = whisper_parsed
+                        write_srt_file(en_caps, en_srt_path)
+                    if not ko_caps:
+                        ko_caps = translate_captions(en_caps, src_lang="en", tgt_lang="ko")
+                        write_srt_file(ko_caps, ko_srt_path)
+
+            # B-3. 유튜브 자막에서 추출 시도 (en 또는 ko가 아직 없는 경우)
+            if (not en_caps or not ko_caps) and using_youtube_api:
+                if not en_caps and "en" in captions_by_lang:
+                    filtered_en = filter_and_offset_captions(captions_by_lang["en"], start_sec, end_sec)
+                    if filtered_en:
+                        en_caps = filtered_en
+                        write_srt_file(en_caps, en_srt_path)
+                if not ko_caps and "ko" in captions_by_lang:
+                    filtered_ko = filter_and_offset_captions(captions_by_lang["ko"], start_sec, end_sec)
+                    if filtered_ko:
+                        ko_caps = filtered_ko
+                        write_srt_file(ko_caps, ko_srt_path)
+
+            # B-4. 유튜브 자막으로도 채워지지 않은 경우 상호 번역 생성
+            # 4-1) 영어 자막만 있고 한국어 자막이 없는 경우 -> 한국어로 자동 번역 생성
+            if en_caps and not ko_caps:
+                logger.info(f"영어 자막만 존재하므로 한국어 자막을 자동 번역 생성합니다 -> {ko_srt_path.name}")
+                ko_caps = translate_captions(en_caps, src_lang="en", tgt_lang="ko")
+                write_srt_file(ko_caps, ko_srt_path)
+            # 4-2) 한국어 자막만 있고 영어 자막이 없는 경우 -> 영어로 자동 번역 생성
+            elif ko_caps and not en_caps:
+                logger.info(f"한국어 자막만 존재하므로 영어 자막을 자동 번역 생성합니다 -> {en_srt_path.name}")
+                en_caps = translate_captions(ko_caps, src_lang="ko", tgt_lang="en")
+                write_srt_file(en_caps, en_srt_path)
+
+            # B-5. 유튜브 자막이 아예 없어 둘 다 없는 경우: faster-whisper AI 음성인식 폴백 가동
+            if not en_caps and not ko_caps:
+                logger.info(f"[{part_tag}] 자막 부재로 faster-whisper AI 음성인식을 가동합니다...")
+                whisper_caps, detected_lang = transcribe_section_whisper(raw_video_path, ffmpeg_exe, whisper_model_size)
+
+                if detected_lang == "ko":
+                    ko_caps = whisper_caps
+                    write_srt_file(ko_caps, ko_srt_path)
+                    logger.info("한국어 음성 인식 완료. 영어 자막을 번역 생성합니다...")
+                    en_caps = translate_captions(ko_caps, src_lang="ko", tgt_lang="en")
+                    write_srt_file(en_caps, en_srt_path)
                 else:
-                    whisper_caps = transcribe_section_whisper(raw_video_path, ffmpeg_exe, whisper_model_size)
-                    part_caps_by_lang["whisper"] = whisper_caps
-                    write_srt_file(whisper_caps, whisper_srt_path)
+                    en_caps = whisper_caps
+                    write_srt_file(en_caps, en_srt_path)
+                    logger.info("영어 음성 인식 완료. 한국어 자막을 번역 생성합니다...")
+                    ko_caps = translate_captions(en_caps, src_lang=detected_lang if detected_lang else "en", tgt_lang="ko")
+                    write_srt_file(ko_caps, ko_srt_path)
 
-            # 영상 하드코딩(Burn-in)에 사용할 자막 파일 결정 (기본값: 한국어 자막만 합성)
-            burn_srt_path = None
-            if burn_lang == "ko" and (ko_srt_path.exists() or "ko" in part_caps_by_lang):
-                burn_srt_path = ko_srt_path
-            elif burn_lang == "en" and (en_srt_path.exists() or "en" in part_caps_by_lang):
+            # Step C: FFmpeg 자막 하드코딩 (Burn-in) - 영상에는 무조건 한국어 자막만 합성
+            burn_srt_path = ko_srt_path
+            if burn_lang == "en":
                 burn_srt_path = en_srt_path
-            elif burn_lang == "bilingual" and "en" in part_caps_by_lang and "ko" in part_caps_by_lang:
-                bilingual_caps = merge_bilingual_captions(part_caps_by_lang["en"], part_caps_by_lang["ko"])
+            elif burn_lang == "bilingual" and en_caps and ko_caps:
+                bilingual_caps = merge_bilingual_captions(en_caps, ko_caps)
                 bilingual_srt_path = srt_dir / f"{safe_title}_{part_tag}_bilingual.srt"
                 write_srt_file(bilingual_caps, bilingual_srt_path)
                 burn_srt_path = bilingual_srt_path
-            elif ko_srt_path.exists() or "ko" in part_caps_by_lang:
-                burn_srt_path = ko_srt_path
-            elif en_srt_path.exists() or "en" in part_caps_by_lang:
-                burn_srt_path = en_srt_path
-            elif whisper_srt_path.exists():
-                burn_srt_path = whisper_srt_path
             else:
-                first_lang = next(iter(part_caps_by_lang.keys()))
-                burn_srt_path = srt_dir / f"{safe_title}_{part_tag}_{first_lang}.srt"
+                burn_srt_path = ko_srt_path  # 기본값: 한국어 자막만 단독 합성
 
             logger.info(f"영상 자막 합성 대상: {burn_srt_path.name}")
 
-            # Step C: FFmpeg 자막 하드코딩 (Burn-in)
+            # Step D: FFmpeg 자막 하드코딩 렌더링
             need_burn = (
                 not burned_video_path.exists()
                 or burned_video_path.stat().st_size < 1024
-                or srt_is_newer
+                or (burn_srt_path and burn_srt_path.exists() and burn_srt_path.stat().st_mtime > burned_video_path.stat().st_mtime)
                 or force_reburn
             )
             if need_burn:
