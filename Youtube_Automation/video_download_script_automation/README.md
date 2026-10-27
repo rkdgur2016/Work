@@ -67,6 +67,7 @@ python pipeline.py --url "https://www.youtube.com/watch?v=VIDEO_ID"
 | `--burn-lang` | | `ko` | 영상에 합성할 자막 종류 (`ko`: 한국어 자막만 합성(기본값), `en`: 영어만, `bilingual`: 영한 이중자막) |
 | `--model-size` | `-m` | `base` | Whisper 폴백 모델 크기 (`tiny`, `base`, `small`, `medium`, `large-v3`) |
 | `--max-height` | | `1080` | 다운로드할 최대 비디오 해상도 세로 크기 (1080, 720 등) |
+| `--transcript-delay` | | `60` | 각 언어 자막(스크립트) 요청 사이 대기 시간(초) - 유튜브 IP 차단 방지 (기본값: 60초) |
 | `--max-parts` | `-p` | `None` (전체) | 최대 처리할 파트 수 (앞부분 일부만 테스트할 때 유용) |
 | `--reburn` | | `False` | 자막 파일 수정 후 영상 강제 재합성 (수정 시간 변경 시 옵션 없이도 자동 감지) |
 | `--no-keep-raw` | | `False` | 자막 하드코딩 완료 후 01_raw_chunks 원본 영상 자동 삭제 |

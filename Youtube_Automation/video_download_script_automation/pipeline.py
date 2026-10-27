@@ -129,31 +129,53 @@ def is_youtube_block_error(e: Exception) -> bool:
         or "blocking requests" in msg
         or "too many requests" in msg
         or "429" in msg
+        or "bot" in msg
     )
 
 
 def fetch_youtube_captions_multi(
     video_id: str,
     target_languages: Tuple[str, ...] = ("en", "ko"),
-    max_retries: int = 1,
-    retry_delay_sec: int = 60
+    max_retries: int = 2,
+    retry_delay_sec: int = 60,
+    delay_between_languages: int = 60
 ) -> Dict[str, List[Dict]]:
     """
     youtube-transcript-api를 이용하여 지정된 모든 언어(예: 영어, 한국어)의 자막을 각각 조회합니다.
     수동 자막(is_generated=False)을 자동 생성 자막보다 우선 선택합니다.
-    유튜브 IP 차단(IpBlocked / 429) 감지 시 1분(60초) 대기 후 재시도합니다.
+    각 언어 자막 요청 사이에 1분(delay_between_languages=60초)의 시간차이를 두어 유튜브 차단을 방지합니다.
+    유튜브 IP 차단(IpBlocked / 429) 감지 시 1분(60초) 대기 후 재시도하며, 이미 수집된 언어 자막은 재요청하지 않고 보존합니다.
     반환값: { 'en': [...], 'ko': [...] }
     """
-    logger.info(f"[{video_id}] 유튜브 자막(API) 다중 언어 조회 시도: {target_languages}...")
+    logger.info(f"[{video_id}] 유튜브 자막(API) 다중 언어 조회 시도: {target_languages} (언어 간 대기 간격: {delay_between_languages}초)...")
+
+    captions_by_lang: Dict[str, List[Dict]] = {}
+    transcript_list = None
+    last_fetch_time: float = 0.0
 
     for attempt in range(max_retries + 1):
-        captions_by_lang = {}
         blocked = False
         try:
-            ytt = YouTubeTranscriptApi()
-            transcript_list = ytt.list(video_id)
+            if transcript_list is None:
+                ytt = YouTubeTranscriptApi()
+                transcript_list = ytt.list(video_id)
 
             for lang in target_languages:
+                # 이미 수집 완료된 언어는 다시 요청하지 않고 건너뜀
+                if lang in captions_by_lang:
+                    continue
+
+                # 이전 언어 자막 요청 이후 delay_between_languages 초가 경과하지 않았다면 남은 시간만큼 대기
+                if last_fetch_time > 0:
+                    elapsed = time.time() - last_fetch_time
+                    wait_time = delay_between_languages - elapsed
+                    if wait_time > 0:
+                        logger.info(
+                            f"[{video_id}] 유튜브 IP 차단 방지를 위해 다음 언어 자막({lang}) 요청 전 "
+                            f"{wait_time:.1f}초(약 {round(wait_time / 60, 1)}분) 동안 대기합니다..."
+                        )
+                        time.sleep(wait_time)
+
                 try:
                     # lang 코드로 시작하는 자막 검색 (예: 'en' -> 'en', 'en-US' / 'ko' -> 'ko', 'ko-KR')
                     candidates = [
@@ -167,6 +189,8 @@ def fetch_youtube_captions_multi(
                     logger.info(f"[{video_id}] [{lang}] 자막 발견: 코드={chosen.language_code}, 자동생성={chosen.is_generated}")
 
                     fetched = chosen.fetch()
+                    last_fetch_time = time.time()
+
                     raw_data = fetched.to_raw_data() if hasattr(fetched, "to_raw_data") else fetched
                     cleaned = []
                     for item in raw_data:
@@ -184,6 +208,7 @@ def fetch_youtube_captions_multi(
                         captions_by_lang[lang] = cleaned
                         logger.info(f"[{video_id}] [{lang}] 자막 {len(cleaned)}개 세그먼트 로드 완료.")
                 except Exception as lang_e:
+                    last_fetch_time = time.time()
                     if is_youtube_block_error(lang_e):
                         logger.warning(f"[{video_id}] [{lang}] 자막 다운로드 중 유튜브 IP 차단 감지: {lang_e}")
                         blocked = True
@@ -195,15 +220,25 @@ def fetch_youtube_captions_multi(
             if is_youtube_block_error(e):
                 logger.warning(f"[{video_id}] 유튜브 자막 목록 조회 중 IP 차단 감지: {e}")
                 blocked = True
+                transcript_list = None
             else:
                 logger.warning(f"[{video_id}] 유튜브 자막 조회 중 예외: {e}")
 
+        # 모든 대상 언어 자막이 확보되었으면 즉시 반환
+        if all(lang in captions_by_lang for lang in target_languages):
+            return captions_by_lang
+
         if blocked and attempt < max_retries:
-            logger.warning(f"[{video_id}] 유튜브 차단(IP Block) 회피를 위해 {retry_delay_sec}초(1분) 동안 대기 후 다시 시도합니다... (시도 {attempt + 1}/{max_retries})")
+            logger.warning(
+                f"[{video_id}] 유튜브 차단(IP Block) 회피를 위해 {retry_delay_sec}초(1분) 동안 대기 후 다시 시도합니다... "
+                f"(시도 {attempt + 1}/{max_retries})"
+            )
             time.sleep(retry_delay_sec)
+            last_fetch_time = 0.0  # retry_delay_sec 동안 대기했으므로 재시도 시 불필요한 추가 대기 방지
             continue
 
         if captions_by_lang:
+            logger.info(f"[{video_id}] 확보된 언어 자막: {list(captions_by_lang.keys())}")
             return captions_by_lang
 
         if blocked:
@@ -212,7 +247,7 @@ def fetch_youtube_captions_multi(
 
         return captions_by_lang
 
-    return {}
+    return captions_by_lang
 
 
 def merge_bilingual_captions(primary_caps: List[Dict], secondary_caps: List[Dict]) -> List[Dict]:
@@ -591,45 +626,64 @@ def burn_subtitles_ffmpeg(
     """
     FFmpeg subtitles 필터를 사용하여 .srt 자막을 영상에 영구 하드코딩 합성합니다.
     Windows 경로 이스케이프 및 유튜브 최적화 인코딩(H.264 / AAC)을 적용합니다.
+    자막 파일 경로에 작은따옴표(')나 특수문자가 포함된 경우 FFmpeg subtitles 필터 파서가
+    따옴표를 벗겨내며 'Unable to open ...' 에러가 발생하는 문제를 방지하기 위해,
+    안전한 임시 자막 경로를 생성하여 합성을 수행합니다.
     """
     output_video.parent.mkdir(parents=True, exist_ok=True)
     logger.info(f"FFmpeg 자막 합성 시작: {input_video.name} + {srt_path.name} -> {output_video.name}")
 
-    # FFmpeg 필터 내 Windows 특수문자 이스케이프 ('\' -> '/', ':' -> '\:')
-    escaped_srt = str(srt_path.resolve()).replace("\\", "/").replace(":", r"\:")
+    temp_srt = None
+    target_srt = srt_path
+    # 작은따옴표(') 등 특수문자로 인한 FFmpeg subtitles 필터 파싱 실패 방지:
+    # 경로에 작은따옴표(')가 포함되어 있으면 안전한 임시 파일로 복사하여 사용
+    if "'" in str(srt_path.resolve()) or " " in str(srt_path.resolve()):
+        temp_srt = Path(f"_temp_burn_{int(time.time() * 1000)}.srt").resolve()
+        shutil.copy2(srt_path, temp_srt)
+        target_srt = temp_srt
 
-    # 가독성 높은 자막 스타일 (흰색 글자, 검은색 외곽선, 하단 여백)
-    style = (
-        "FontSize=20,"
-        "PrimaryColour=&H00FFFFFF,"
-        "OutlineColour=&H00000000,"
-        "BorderStyle=3,"
-        "Outline=1.5,"
-        "Shadow=0,"
-        "MarginV=28"
-    )
-    subtitles_filter = f"subtitles='{escaped_srt}':force_style='{style}'"
+    try:
+        # FFmpeg 필터 내 Windows 특수문자 이스케이프 ('\' -> '/', ':' -> '\:')
+        escaped_srt = str(target_srt.resolve()).replace("\\", "/").replace(":", r"\:")
 
-    cmd = [
-        ffmpeg_exe,
-        "-y",
-        "-i", str(input_video),
-        "-vf", subtitles_filter,
-        "-c:v", "libx264",
-        "-crf", "21",
-        "-preset", "veryfast",
-        "-c:a", "aac",
-        "-b:a", "192k",
-        str(output_video)
-    ]
+        # 가독성 높은 자막 스타일 (흰색 글자, 검은색 외곽선, 하단 여백)
+        style = (
+            "FontSize=20,"
+            "PrimaryColour=&H00FFFFFF,"
+            "OutlineColour=&H00000000,"
+            "BorderStyle=3,"
+            "Outline=1.5,"
+            "Shadow=0,"
+            "MarginV=28"
+        )
+        subtitles_filter = f"subtitles='{escaped_srt}':force_style='{style}'"
 
-    res = subprocess.run(cmd, capture_output=True, text=True)
-    if res.returncode != 0:
-        logger.error(f"FFmpeg 자막 합성 실패: {res.stderr}")
-        return False
+        cmd = [
+            ffmpeg_exe,
+            "-y",
+            "-i", str(input_video),
+            "-vf", subtitles_filter,
+            "-c:v", "libx264",
+            "-crf", "21",
+            "-preset", "veryfast",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            str(output_video)
+        ]
 
-    logger.info(f"자막 합성 완료! 최종 영상: {output_video.name} ({output_video.stat().st_size / (1024*1024):.1f} MB)")
-    return True
+        res = subprocess.run(cmd, capture_output=True, text=True)
+        if res.returncode != 0:
+            logger.error(f"FFmpeg 자막 합성 실패: {res.stderr}")
+            return False
+
+        logger.info(f"자막 합성 완료! 최종 영상: {output_video.name} ({output_video.stat().st_size / (1024*1024):.1f} MB)")
+        return True
+    finally:
+        if temp_srt and temp_srt.exists():
+            try:
+                temp_srt.unlink()
+            except Exception:
+                pass
 
 
 # =====================================================================
@@ -647,12 +701,13 @@ def process_video_pipeline(
     keep_raw_chunks: bool = True,
     max_parts: Optional[int] = None,
     max_height: int = 1080,
-    force_reburn: bool = False
+    force_reburn: bool = False,
+    transcript_delay: int = 60
 ) -> Dict:
     """
     유튜브 영상 처리 메인 파이프라인:
     - 1) 사용자 지정 구간 길이(분/초) 분할 또는 쇼츠용 특정 시간대 슬라이싱
-    - 2) youtube-transcript-api를 통해 영어(en)와 한국어(ko) 자막을 각각 추출하여 2개 파일로 분리 저장
+    - 2) youtube-transcript-api를 통해 영어(en)와 한국어(ko) 자막을 각각 추출하여 2개 파일로 분리 저장 (언어 간 1분 시간차이 적용)
     - 3) 0초 기준 상대 타임스탬프 .srt 자막 생성 (_en.srt, _ko.srt)
     - 4) FFmpeg 자막 하드코딩 영상 렌더링 (한국어 자막만 합성)
     - 5) 출력 디렉토리 하위에 '영상 제목' 폴더를 자동 생성하여 결과 분류
@@ -663,7 +718,13 @@ def process_video_pipeline(
     # 1) 비디오 메타데이터 조회
     info = get_video_info(url)
     total_duration = info["duration"]
-    safe_title = re.sub(r'[\\/*?:"<>|]', "", info["title"]).strip().replace(" ", "_")[:60]
+    legacy_safe_title = re.sub(r'[\\/*?:"<>|]', "", info["title"]).strip().replace(" ", "_")[:60]
+    safe_title = re.sub(r'[\\/*?:"<>|\']', "", info["title"]).strip().replace(" ", "_")[:60]
+
+    # 기존에 작은따옴표(')가 포함된 폴더가 이미 존재하는 경우 기존 작업물 재사용
+    if (Path(output_dir).resolve() / legacy_safe_title).exists():
+        safe_title = legacy_safe_title
+
     video_id = info["id"]
 
     logger.info(f"=== 작업 대상: [{safe_title}] (ID: {video_id}, 총길이: {format_seconds_to_hms(total_duration)}) ===")
@@ -677,8 +738,12 @@ def process_video_pipeline(
     for d in [raw_dir, srt_dir, burned_dir]:
         d.mkdir(parents=True, exist_ok=True)
 
-    # 2) 1단계: 전체 유튜브 자막 다중 언어(영어, 한국어 등) 조회 시도
-    captions_by_lang = fetch_youtube_captions_multi(video_id, languages)
+    # 2) 1단계: 전체 유튜브 자막 다중 언어(영어, 한국어 등) 조회 시도 (언어 간 1분 간격 시간차이 적용)
+    captions_by_lang = fetch_youtube_captions_multi(
+        video_id,
+        target_languages=languages,
+        delay_between_languages=transcript_delay
+    )
     using_youtube_api = len(captions_by_lang) > 0
 
     if using_youtube_api:
@@ -1003,6 +1068,13 @@ def main():
     )
 
     parser.add_argument(
+        "--transcript-delay",
+        type=int,
+        default=60,
+        help="각 언어 자막(스크립트) 요청 사이의 대기 시간(초) - 유튜브 IP 차단 방지 (기본값: 60초)"
+    )
+
+    parser.add_argument(
         "--reburn",
         action="store_true",
         help="자막을 수정한 후 영상을 다시 합성할 때 강제 재합성 (자막 파일이 수정되었으면 옵션 없이도 자동 감지됨)"
@@ -1037,7 +1109,8 @@ def main():
         keep_raw_chunks=not args.no_keep_raw,
         max_parts=args.max_parts,
         max_height=args.max_height,
-        force_reburn=args.reburn
+        force_reburn=args.reburn,
+        transcript_delay=args.transcript_delay
     )
 
 
