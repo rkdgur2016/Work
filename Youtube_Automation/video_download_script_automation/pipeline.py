@@ -615,16 +615,80 @@ def write_srt_file(segments: List[Dict], srt_path: Path):
 
 
 # =====================================================================
-# 7. FFmpeg 자막 하드코딩 (Burn-in)
 # =====================================================================
+# 7. FFmpeg 자막 하드코딩 (Burn-in) 및 배경음악(BGM) 합성
+# =====================================================================
+def check_audio_stream(media_path: Path, ffmpeg_exe: str) -> bool:
+    """미디어 파일에 오디오 스트림이 존재하는지 검사합니다."""
+    try:
+        probe_exe = str(Path(ffmpeg_exe).parent / "ffprobe.exe")
+        if not Path(probe_exe).exists():
+            probe_exe = shutil.which("ffprobe") or "ffprobe"
+        cmd = [
+            probe_exe,
+            "-v", "error",
+            "-select_streams", "a",
+            "-show_entries", "stream=codec_type",
+            "-of", "csv=p=0",
+            str(media_path)
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return "audio" in res.stdout.lower()
+    except Exception:
+        return True
+
+
+def resolve_bgm_path(bgm_input: Optional[str]) -> Optional[Path]:
+    """
+    사용자가 지정한 BGM 파일 경로를 안전하게 확인하고 실제 Path 객체로 반환합니다.
+    (Windows 환경에서 '/bgm.mp3' 형태 입력이나 상대 경로 처리 방어)
+    """
+    if not bgm_input:
+        return None
+    raw = str(bgm_input).strip()
+    if not raw:
+        return None
+
+    # 1) 원본 Path 직접 확인
+    p = Path(raw)
+    if p.exists() and p.is_file():
+        return p.resolve()
+
+    # 2) 선행 슬래시나 역슬래시 제거 후 현재 작업 디렉토리 기준 확인
+    stripped = raw.lstrip("/\\")
+    p_stripped = Path(stripped)
+    if p_stripped.exists() and p_stripped.is_file():
+        return p_stripped.resolve()
+
+    # 3) 스크립트 실행 위치(video_download_script_automation) 기준 확인
+    script_dir = Path(__file__).parent.resolve()
+    if (script_dir / stripped).exists() and (script_dir / stripped).is_file():
+        return (script_dir / stripped).resolve()
+
+    # 4) 상위 디렉토리 탐색
+    for parent in [Path.cwd(), script_dir, Path.cwd().parent]:
+        cand = list(parent.glob(f"**/{stripped}"))
+        if cand and cand[0].is_file():
+            return cand[0].resolve()
+
+    return p.resolve()
+
+
 def burn_subtitles_ffmpeg(
     input_video: Path,
     srt_path: Path,
     output_video: Path,
-    ffmpeg_exe: str
+    ffmpeg_exe: str,
+    bgm_path: Optional[Path] = None,
+    bgm_start_sec: float = 0.0,
+    bgm_end_sec: Optional[float] = None,
+    bgm_volume: float = 0.2,
+    bgm_fade_sec: float = 1.5,
+    chunk_duration: Optional[float] = None
 ) -> bool:
     """
     FFmpeg subtitles 필터를 사용하여 .srt 자막을 영상에 영구 하드코딩 합성합니다.
+    BGM이 지정된 경우 배경음악의 특정 시간대를 슬라이싱하고 볼륨/페이드 인·아웃을 적용하여 믹싱합니다.
     Windows 경로 이스케이프 및 유튜브 최적화 인코딩(H.264 / AAC)을 적용합니다.
     자막 파일 경로에 작은따옴표(')나 특수문자가 포함된 경우 FFmpeg subtitles 필터 파서가
     따옴표를 벗겨내며 'Unable to open ...' 에러가 발생하는 문제를 방지하기 위해,
@@ -658,25 +722,83 @@ def burn_subtitles_ffmpeg(
         )
         subtitles_filter = f"subtitles='{escaped_srt}':force_style='{style}'"
 
-        cmd = [
-            ffmpeg_exe,
-            "-y",
-            "-i", str(input_video),
-            "-vf", subtitles_filter,
-            "-c:v", "libx264",
-            "-crf", "21",
-            "-preset", "veryfast",
-            "-c:a", "aac",
-            "-b:a", "192k",
-            str(output_video)
-        ]
+        if bgm_path and bgm_path.exists():
+            logger.info(
+                f"배경음악(BGM) 믹싱 모드: {bgm_path.name} "
+                f"(시작={bgm_start_sec}초, 볼륨={bgm_volume}, 페이드={bgm_fade_sec}초)"
+            )
+            has_voice = check_audio_stream(input_video, ffmpeg_exe)
+
+            # 페이드 인/아웃 필터 구성
+            fade_parts = []
+            if bgm_fade_sec > 0:
+                in_d = bgm_fade_sec
+                if chunk_duration and chunk_duration > 0:
+                    in_d = min(bgm_fade_sec, chunk_duration / 2)
+                fade_parts.append(f"afade=t=in:ss=0:d={in_d:.2f}")
+
+                if chunk_duration and chunk_duration > in_d:
+                    out_d = min(bgm_fade_sec, chunk_duration / 2)
+                    out_st = max(0.0, chunk_duration - out_d)
+                    fade_parts.append(f"afade=t=out:st={out_st:.2f}:d={out_d:.2f}")
+
+            fade_str = ("," + ",".join(fade_parts)) if fade_parts else ""
+
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-i", str(input_video),
+            ]
+            if bgm_start_sec > 0:
+                cmd.extend(["-ss", str(bgm_start_sec)])
+            if bgm_end_sec and bgm_end_sec > bgm_start_sec:
+                cmd.extend(["-to", str(bgm_end_sec)])
+            cmd.extend(["-i", str(bgm_path)])
+
+            if has_voice:
+                filter_complex = (
+                    f"[0:v]{subtitles_filter}[v];"
+                    f"[0:a]volume=1.0[voice];"
+                    f"[1:a]volume={bgm_volume}{fade_str}[bgm];"
+                    f"[voice][bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a]"
+                )
+            else:
+                filter_complex = (
+                    f"[0:v]{subtitles_filter}[v];"
+                    f"[1:a]volume={bgm_volume}{fade_str}[a]"
+                )
+
+            cmd.extend([
+                "-filter_complex", filter_complex,
+                "-map", "[v]",
+                "-map", "[a]",
+                "-c:v", "libx264",
+                "-crf", "21",
+                "-preset", "veryfast",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                str(output_video)
+            ])
+        else:
+            cmd = [
+                ffmpeg_exe,
+                "-y",
+                "-i", str(input_video),
+                "-vf", subtitles_filter,
+                "-c:v", "libx264",
+                "-crf", "21",
+                "-preset", "veryfast",
+                "-c:a", "aac",
+                "-b:a", "192k",
+                str(output_video)
+            ]
 
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
-            logger.error(f"FFmpeg 자막 합성 실패: {res.stderr}")
+            logger.error(f"FFmpeg 자막/BGM 합성 실패: {res.stderr}")
             return False
 
-        logger.info(f"자막 합성 완료! 최종 영상: {output_video.name} ({output_video.stat().st_size / (1024*1024):.1f} MB)")
+        logger.info(f"자막/영상 합성 완료! 최종 영상: {output_video.name} ({output_video.stat().st_size / (1024*1024):.1f} MB)")
         return True
     finally:
         if temp_srt and temp_srt.exists():
@@ -684,6 +806,7 @@ def burn_subtitles_ffmpeg(
                 temp_srt.unlink()
             except Exception:
                 pass
+
 
 
 # =====================================================================
@@ -702,18 +825,37 @@ def process_video_pipeline(
     max_parts: Optional[int] = None,
     max_height: int = 1080,
     force_reburn: bool = False,
-    transcript_delay: int = 60
+    transcript_delay: int = 60,
+    bgm_path: Optional[str] = None,
+    bgm_start: Optional[str] = None,
+    bgm_end: Optional[str] = None,
+    bgm_volume: float = 0.2,
+    bgm_fade: float = 1.5
 ) -> Dict:
     """
     유튜브 영상 처리 메인 파이프라인:
     - 1) 사용자 지정 구간 길이(분/초) 분할 또는 쇼츠용 특정 시간대 슬라이싱
     - 2) youtube-transcript-api를 통해 영어(en)와 한국어(ko) 자막을 각각 추출하여 2개 파일로 분리 저장 (언어 간 1분 시간차이 적용)
     - 3) 0초 기준 상대 타임스탬프 .srt 자막 생성 (_en.srt, _ko.srt)
-    - 4) FFmpeg 자막 하드코딩 영상 렌더링 (한국어 자막만 합성)
+    - 4) FFmpeg 자막 하드코딩 영상 렌더링 (한국어 자막만 합성, 선택 시 BGM 특정 구간 믹싱)
     - 5) 출력 디렉토리 하위에 '영상 제목' 폴더를 자동 생성하여 결과 분류
     """
     ffmpeg_exe, ffmpeg_dir = get_ffmpeg_paths()
     logger.info(f"사용 FFmpeg 경로: {ffmpeg_exe}")
+
+    # BGM 설정 확인 및 해석
+    resolved_bgm = resolve_bgm_path(bgm_path)
+    if bgm_path and (not resolved_bgm or not resolved_bgm.exists()):
+        logger.warning(f"지정한 BGM 파일을 찾을 수 없습니다: {bgm_path} (BGM 없이 계속 진행합니다)")
+        resolved_bgm = None
+    elif resolved_bgm:
+        logger.info(
+            f"배경음악(BGM) 설정 완료: {resolved_bgm.name} "
+            f"(시작={bgm_start or '00:00'}, 종료={bgm_end or '영상길이에 맞춤'}, 볼륨={bgm_volume}, 페이드={bgm_fade}초)"
+        )
+
+    bgm_start_sec = parse_time_str(bgm_start) if bgm_start else 0.0
+    bgm_end_sec = parse_time_str(bgm_end) if bgm_end else None
 
     # 1) 비디오 메타데이터 조회
     info = get_video_info(url)
@@ -931,18 +1073,43 @@ def process_video_pipeline(
             logger.info(f"영상 자막 합성 대상: {burn_srt_path.name}")
 
             # Step D: FFmpeg 자막 하드코딩 렌더링
+            chunk_duration = end_sec - start_sec
+
+            bgm_marker_path = burned_video_path.with_suffix(".mp4.bgm_meta")
+            bgm_current_meta = f"{str(resolved_bgm)}:{bgm_start_sec}:{bgm_end_sec}:{bgm_volume}:{bgm_fade}" if resolved_bgm else "none"
+            prev_bgm_meta = bgm_marker_path.read_text(encoding="utf-8").strip() if bgm_marker_path.exists() else ""
+            bgm_changed = (bgm_current_meta != prev_bgm_meta)
+
             need_burn = (
                 not burned_video_path.exists()
                 or burned_video_path.stat().st_size < 1024
                 or (burn_srt_path and burn_srt_path.exists() and burn_srt_path.stat().st_mtime > burned_video_path.stat().st_mtime)
+                or (resolved_bgm and resolved_bgm.exists() and resolved_bgm.stat().st_mtime > burned_video_path.stat().st_mtime)
+                or bgm_changed
                 or force_reburn
             )
             if need_burn:
-                burn_success = burn_subtitles_ffmpeg(raw_video_path, burn_srt_path, burned_video_path, ffmpeg_exe)
+                burn_success = burn_subtitles_ffmpeg(
+                    input_video=raw_video_path,
+                    srt_path=burn_srt_path,
+                    output_video=burned_video_path,
+                    ffmpeg_exe=ffmpeg_exe,
+                    bgm_path=resolved_bgm,
+                    bgm_start_sec=bgm_start_sec,
+                    bgm_end_sec=bgm_end_sec,
+                    bgm_volume=bgm_volume,
+                    bgm_fade_sec=bgm_fade,
+                    chunk_duration=chunk_duration
+                )
                 if not burn_success:
                     logger.error(f"파트 {idx} 자막 합성 실패")
                     summary_results["failed_parts"].append({"part": idx, "tag": part_tag, "reason": "burn_failed"})
                     continue
+                else:
+                    try:
+                        bgm_marker_path.write_text(bgm_current_meta, encoding="utf-8")
+                    except Exception:
+                        pass
             else:
                 logger.info(f"기존 합성 영상 재사용: {burned_video_path.name}")
 
@@ -1080,6 +1247,38 @@ def main():
         help="자막을 수정한 후 영상을 다시 합성할 때 강제 재합성 (자막 파일이 수정되었으면 옵션 없이도 자동 감지됨)"
     )
 
+    # 4. 배경음악(BGM) 설정
+    parser.add_argument(
+        "--bgm",
+        type=str,
+        default=None,
+        help="영상에 합성할 배경음악(BGM) 오디오 파일 경로 (예: Coldplay-Paradise.mp3)"
+    )
+    parser.add_argument(
+        "--bgm-start",
+        type=str,
+        default=None,
+        help="BGM 오디오 파일의 시작 시간 (예: '00:33', '33', '01:15', 기본값: 0초)"
+    )
+    parser.add_argument(
+        "--bgm-end",
+        type=str,
+        default=None,
+        help="BGM 오디오 파일의 종료 시간 (예: '01:20', '80', 기본값: 영상 길이에 맞춤)"
+    )
+    parser.add_argument(
+        "--bgm-volume",
+        type=float,
+        default=0.2,
+        help="BGM 볼륨 크기 (0.0~1.0, 기본값: 0.2 - 20%% 수준)"
+    )
+    parser.add_argument(
+        "--bgm-fade",
+        type=float,
+        default=1.5,
+        help="BGM 시작 및 종료 페이드 인/아웃 시간(초) (기본값: 1.5초)"
+    )
+
     args = parser.parse_args()
     lang_list = tuple(code.strip() for code in args.languages.split(",") if code.strip())
 
@@ -1110,7 +1309,12 @@ def main():
         max_parts=args.max_parts,
         max_height=args.max_height,
         force_reburn=args.reburn,
-        transcript_delay=args.transcript_delay
+        transcript_delay=args.transcript_delay,
+        bgm_path=args.bgm,
+        bgm_start=args.bgm_start,
+        bgm_end=args.bgm_end,
+        bgm_volume=args.bgm_volume,
+        bgm_fade=args.bgm_fade
     )
 
 

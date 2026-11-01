@@ -71,6 +71,11 @@ python pipeline.py --url "https://www.youtube.com/watch?v=VIDEO_ID"
 | `--max-parts` | `-p` | `None` (전체) | 최대 처리할 파트 수 (앞부분 일부만 테스트할 때 유용) |
 | `--reburn` | | `False` | 자막 파일 수정 후 영상 강제 재합성 (수정 시간 변경 시 옵션 없이도 자동 감지) |
 | `--no-keep-raw` | | `False` | 자막 하드코딩 완료 후 01_raw_chunks 원본 영상 자동 삭제 |
+| `--bgm` | | `None` | **배경음악 합성**: 추가할 오디오 파일 경로 (예: `'Coldplay-Paradise.mp3'`) |
+| `--bgm-start` | | `0초` | **배경음악 합성**: BGM 시작 구간 (예: `'00:33'`, `'33'`, `'01:15'`) |
+| `--bgm-end` | | `None` (자동) | **배경음악 합성**: BGM 종료 구간 (미지정 시 영상 길이에 맞춰 자동 종료) |
+| `--bgm-volume` | | `0.2` | **배경음악 합성**: BGM 볼륨 크기 (0.0~1.0, 기본값: `0.2`로 20% 수준) |
+| `--bgm-fade` | | `1.5` | **배경음악 합성**: BGM 시작/종료 페이드 인/아웃 시간(초) (기본값: `1.5`초) |
 
 ### 실행 예시
 
@@ -83,7 +88,14 @@ python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --section "01:3
 python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --start "01:30" --end "02:15"
 ```
 
-**2. 자막 오타 직접 수정 후 영상 재합성 (Re-burning)**
+**2. 쇼츠 영상에 원하는 배경음악(BGM) 시간대 선택 및 볼륨/페이드 믹싱**
+- 원하는 BGM 오디오 파일의 특정 하이라이트 구간(예: 33초부터)을 지정하여 쇼츠 영상의 원래 목소리와 자연스럽게 합성합니다.
+```bash
+# 21분 00초 ~ 21분 09초 쇼츠에 Coldplay-Paradise.mp3의 33초부터 BGM을 볼륨 40%로 삽입
+python pipeline.py -u "https://www.youtube.com/watch?v=y_woFP79F0Q&t=373s" --section "21:00-21:09" --bgm "Coldplay-Paradise.mp3" --bgm-start "00:33" --bgm-volume 0.4
+```
+
+**3. 자막 오타 직접 수정 후 영상 재합성 (Re-burning)**
 - `02_subtitles_srt` 폴더의 `.srt` 자막 파일에서 오타를 직접 수정하고 저장(`Ctrl + S`)한 뒤, **동일한 명령어를 다시 실행**하기만 하면 됩니다.
 - 스크립트가 **자막 파일의 수정 시간을 자동으로 감지**하여, 유튜브 재다운로드 없이 기존 원본 영상(`01_raw_chunks`)에 수정된 자막만 즉시 다시 입혀줍니다.
 ```bash
@@ -94,22 +106,22 @@ python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --section "01:3
 python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --section "01:30-02:15" --reburn
 ```
 
-**3. 영어 자막을 영상에 합성하고 싶을 때 (`--burn-lang en`)**
+**4. 영어 자막을 영상에 합성하고 싶을 때 (`--burn-lang en`)**
 ```bash
 python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --section "01:30-02:15" --burn-lang en
 ```
 
-**4. 5분 단위로 자유롭게 분할하여 앞부분 2개 파트(10분)만 빠른 테스트 실행**
+**5. 5분 단위로 자유롭게 분할하여 앞부분 2개 파트(10분)만 빠른 테스트 실행**
 ```bash
 python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --chunk-min 5 -p 2
 ```
 
-**5. 720p 해상도로 빠르게 처리하고 임시 원본 영상 자동 정리**
+**6. 720p 해상도로 빠르게 처리하고 임시 원본 영상 자동 정리**
 ```bash
 python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --max-height 720 --no-keep-raw
 ```
 
-**6. 초 단위(300초 = 5분) 지정 및 Whisper Small 고품질 폴백**
+**7. 초 단위(300초 = 5분) 지정 및 Whisper Small 고품질 폴백**
 ```bash
 python pipeline.py -u "https://www.youtube.com/watch?v=VIDEO_ID" --chunk-sec 300 -m small
 ```
